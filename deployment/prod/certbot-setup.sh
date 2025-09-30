@@ -11,63 +11,39 @@ setup_certbot_runner() {
     local network="$6"
     local subnet="$7"
     local cb_sa="$8"
+    local project_id="$9"
 
-    echo "  - Setting up NAT components for certbot..."
+    echo "  - Setting up certbot VM with external IP for internet access..."
     local region="${zone%-*}"
-    
-    # Create Cloud Router for NAT if it doesn't exist
-    if ! gcloud compute routers describe "certbot-nat-router" --region="$region" >/dev/null 2>&1; then
-        echo "    - Creating NAT router"
-        gcloud compute routers create "certbot-nat-router" \
+
+    # Create firewall rule to allow IAP SSH access to certbot VMs
+    if ! gcloud compute firewall-rules describe "allow-iap-ssh-certbot" >/dev/null 2>&1; then
+        echo "    - Creating firewall rule to allow IAP SSH access to certbot VMs"
+        gcloud compute firewall-rules create "allow-iap-ssh-certbot" \
             --network="$network" \
-            --region="$region"
-    fi
-    
-    # Create Cloud NAT if it doesn't exist
-    if ! gcloud compute routers nats describe "certbot-nat" --router="certbot-nat-router" --region="$region" >/dev/null 2>&1; then
-        echo "    - Creating NAT configuration"
-        gcloud compute routers nats create "certbot-nat" \
-            --router="certbot-nat-router" \
-            --region="$region" \
-            --nat-all-subnet-ip-ranges \
-            --auto-allocate-nat-external-ips
+            --direction=INGRESS \
+            --action=ALLOW \
+            --rules=tcp:22 \
+            --source-ranges=35.235.240.0/20 \
+            --target-tags=certbot \
+            --priority=400
+    else
+        echo "    - Firewall rule 'allow-iap-ssh-certbot' already exists, skipping creation"
     fi
 
-    # Create firewall rule to DENY all egress traffic by default
-    if ! gcloud compute firewall-rules describe "deny-all-egress" >/dev/null 2>&1; then
-        echo "    - Creating default deny egress rule"
-        gcloud compute firewall-rules create "deny-all-egress" \
+    # Create firewall rule to block all other inbound traffic to certbot VMs
+    if ! gcloud compute firewall-rules describe "deny-certbot-ingress" >/dev/null 2>&1; then
+        echo "    - Creating firewall rule to block other inbound traffic to certbot VMs"
+        gcloud compute firewall-rules create "deny-certbot-ingress" \
             --network="$network" \
-            --direction=EGRESS \
+            --direction=INGRESS \
             --action=DENY \
             --rules=all \
-            --destination-ranges=0.0.0.0/0 \
-            --priority=1000
-    fi
-
-    # Create firewall rule to allow egress traffic ONLY for certbot-tagged instances
-    if ! gcloud compute firewall-rules describe "allow-certbot-egress" >/dev/null 2>&1; then
-        echo "    - Creating firewall rule for certbot egress"
-        gcloud compute firewall-rules create "allow-certbot-egress" \
-            --network="$network" \
-            --direction=EGRESS \
-            --action=ALLOW \
-            --rules=all \
-            --destination-ranges=0.0.0.0/0 \
+            --source-ranges=0.0.0.0/0 \
             --target-tags=certbot \
             --priority=500
-    fi
-
-    # Create firewall rule to allow Private Google Access for all VMs (Google APIs)
-    if ! gcloud compute firewall-rules describe "allow-private-google-access" >/dev/null 2>&1; then
-        echo "    - Creating firewall rule for Private Google Access"
-        gcloud compute firewall-rules create "allow-private-google-access" \
-            --network="$network" \
-            --direction=EGRESS \
-            --action=ALLOW \
-            --rules=tcp:443,tcp:80 \
-            --destination-ranges=199.36.153.8/30,199.36.153.4/30 \
-            --priority=500
+    else
+        echo "    - Firewall rule 'deny-certbot-ingress' already exists, skipping creation"
     fi
 
     local startup_script=$(cat << 'EOSCRIPT'
@@ -77,13 +53,17 @@ set -xe
 # Update and install packages
 apt-get update && apt-get install -y python3-pip jq
 pip3 install certbot certbot-dns-google google-cloud-secret-manager
-certbot certonly --agree-tos --email ${EMAIL} --dns-google --non-interactive -d ${FQDN} --dns-google-propagation-seconds 30
+# Set up Google Cloud DNS credentials for certbot
+export GOOGLE_CLOUD_PROJECT=${PROJECT_ID}
+certbot certonly --agree-tos --email ${EMAIL} --dns-google --non-interactive -d ${FQDN} \
+    --dns-google-propagation-seconds 30
 CRT_DIR="/etc/letsencrypt/live/${FQDN}"
 [ -d "$CRT_DIR" ] || exit 1
 gcloud secrets versions add ${SEC_CERT} --data-file="$CRT_DIR/fullchain.pem"
 gcloud secrets versions add ${SEC_KEY} --data-file="$CRT_DIR/privkey.pem"
 cat > /etc/cron.daily/certbot-renew << 'EOF'
 #!/bin/sh
+export GOOGLE_CLOUD_PROJECT=${PROJECT_ID}
 certbot renew --dns-google --quiet --deploy-hook "bash -c 'CRT_DIR=/etc/letsencrypt/live/${FQDN}' && gcloud secrets versions add ${SEC_CERT} --data-file=\$CRT_DIR/fullchain.pem && gcloud secrets versions add ${SEC_KEY} --data-file=\$CRT_DIR/privkey.pem"
 EOF
 chmod +x /etc/cron.daily/certbot-renew
@@ -94,6 +74,7 @@ EOSCRIPT
     startup_script=${startup_script//'${FQDN}'/$fqdn}
     startup_script=${startup_script//'${SEC_CERT}'/$sec_cert}
     startup_script=${startup_script//'${SEC_KEY}'/$sec_key}
+    startup_script=${startup_script//'${PROJECT_ID}'/$project_id}
 
     echo "Certbot Runner Configuration:"
     echo "========================="
@@ -105,7 +86,9 @@ EOSCRIPT
     echo "Network:          $network"
     echo "Subnet:           $subnet"
     echo "Service Account:  $cb_sa"
+    echo "Project ID:       $project_id"
     echo "========================="
+    echo "Press Enter to continue with certbot VM creation, or Ctrl+C to abort"
     read -r
 
     if ! gcloud compute instances describe certbot-runner --zone="$zone" >/dev/null 2>&1; then
@@ -113,7 +96,7 @@ EOSCRIPT
         gcloud compute instances create certbot-runner \
             --zone="$zone" \
             --machine-type=e2-micro \
-            --network-interface="network=$network,subnet=$subnet,no-address" \
+            --network-interface="network=$network,subnet=$subnet" \
             --service-account="$cb_sa" \
             --scopes=https://www.googleapis.com/auth/cloud-platform \
             --tags=certbot \
@@ -122,7 +105,7 @@ EOSCRIPT
             --metadata="startup-script=$startup_script"
         echo "  - VM created successfully"
     else
-        echo "  - certbot‑runner VM already exists in zone $zone"
+        echo "  - certbot-runner VM already exists in zone $zone, skipping creation"
     fi
 }
 
