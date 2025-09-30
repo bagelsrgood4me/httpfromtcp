@@ -4,12 +4,6 @@ FROM golang:1.23-alpine
 # Set the working directory
 WORKDIR /app
 
-# Install openssl
-RUN apk add --no-cache openssl
-
-# Generate self-signed certificate
-RUN openssl req -x509 -newkey rsa:4096 -keyout key.pem -out cert.pem -sha256 -days 365 -nodes -subj "/CN=localhost"
-
 # Copy go.mod and go.sum
 COPY go.mod ./
 # Download dependencies

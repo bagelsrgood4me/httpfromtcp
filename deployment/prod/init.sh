@@ -100,7 +100,7 @@ CB_SA="certbot-sa@${PROJECT_ID}.iam.gserviceaccount.com"
     read -r
 
 
-echo "[1/7] Set project & enable APIs"
+echo "[1/8] Set project & enable APIs"
 gcloud config set project "$PROJECT_ID" >/dev/null
 for SVC in "${APIS[@]}"; do
   if ! gcloud services list --enabled --format='value(config.name)' | grep -qx "$SVC"; then
@@ -111,12 +111,7 @@ for SVC in "${APIS[@]}"; do
   fi
 done
 
-########################################
-# 2) FOUNDATIONS — Repo, Bucket, SAs, IAM, Secrets, Certs (bootstrap once)
-########################################
-echo "[2/7] Foundations"
-
-echo "[2.1] Artifact Registry"
+echo "[2/8] Artifact Registry"
 
 # 2.1 Artifact Registry repo
 if ! gcloud artifacts repositories describe "$REPO_NAME" --location="$REPO_LOC" >/dev/null 2>&1; then
@@ -127,7 +122,7 @@ else
   echo "  - Repository ${REPO_LOC}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME} already exists"
 fi
 
-echo "[2.2] Storage Bucket"
+echo "[3/8] Storage Bucket"
 FIRST_REGION=${REGIONS%% *}  # Get first region from REGIONS list
 if ! gcloud storage buckets describe "gs://${BUCKET}" >/dev/null 2>&1; then
   echo "  - Creating storage bucket: gs://${BUCKET} in ${FIRST_REGION}"
@@ -137,7 +132,7 @@ else
   echo "  - Bucket gs://${BUCKET} already exists"
 fi
 
-echo "[2.3] Service Accounts and IAM"
+echo "[4/8] Service Accounts and IAM"
 echo "  - Setting up VM service account:"
 if ! gcloud iam service-accounts describe "$VM_SA" >/dev/null 2>&1; then
   echo "    - Creating service account: $VM_SA"
@@ -176,7 +171,7 @@ for ROLE in roles/dns.admin roles/secretmanager.secretVersionAdder roles/secretm
   fi
 done
 
-echo "[2.4] Adding TLS Cert/Key Secrets"
+echo "[5/8] TLS Cert/Key Secrets"
 echo "  - Checking TLS certificate secrets:"
 if ! gcloud secrets describe "$SEC_CERT" >/dev/null 2>&1; then
   echo "    - Creating certificate secret: $SEC_CERT"
@@ -194,10 +189,7 @@ else
   echo "    - Private key secret $SEC_KEY already exists"
 fi
 
-########################################
-# 3) GEO DNS (zone + A record)
-########################################
-echo "[3/7] GeoDNS"
+echo "[6/8] GeoDNS Zone"
 if ! gcloud dns managed-zones describe "$DNS_ZONE_NAME" >/dev/null 2>&1; then
   echo "  - Creating DNS zone: $DNS_ZONE_NAME for domain: $ORG_DOMAIN"
   gcloud dns managed-zones create "$DNS_ZONE_NAME" --dns-name="${ORG_DOMAIN}." --visibility=public --description="$ENV"
@@ -211,8 +203,7 @@ else
   echo "  - DNS zone $DNS_ZONE_NAME already exists"
 fi
 
-# 4) Cert bootstrap only if secrets have no versions
-echo "[4/7] Bootstrapping TLS certs (if needed)"
+echo "[7/8] Bootstrapping TLS certs (if needed)"
 CRT_V=$(gcloud secrets versions list "$SEC_CERT" --format="value(name)" | wc -l | tr -d ' ')
 KEY_V=$(gcloud secrets versions list "$SEC_KEY"  --format="value(name)" | wc -l | tr -d ' ')
 if [[ $CRT_V -eq 0 || $KEY_V -eq 0 ]]; then
@@ -232,18 +223,14 @@ else
   echo "  - TLS secrets already have versions; skip bootstrap"
 fi
 
-########################################
-# 5) FIREWALL (create if missing)
-########################################
-echo "[5/7] Firewall"
+
+echo "[8/8] Firewall"
 # Source and execute the firewall setup script
 source "$(dirname "$0")/firewall-setup.sh"
 setup_firewall_rules "$APP" "$NETWORK" "$PORT_TLS" "$PORT_HTTP"
 
-########################################
-# 6) PER‑REGION Infra — NAT, template, MIGs, HC, BE, IP, FR
-########################################
-echo "[6/7] Regional infra"
+
+echo "[9/12] Regional infra — NAT, template, MIGs, HC, BE, IP, FR"
 for REGION in "${REGIONS[@]}"; do
   echo "  == ${REGION} =="
   # 6.1 NAT (router + nat)
@@ -262,25 +249,25 @@ for REGION in "${REGIONS[@]}"; do
     echo "    - Cloud NAT already exists"
   fi
 
-  # 6.2 Instance template (versioned by TEMPLATE_VER)
+  # 6.2 Instance template (versioned by TEMPLATE_VER) - Network LB with passthrough
   TMPL="${APP}-tmpl-${REGION}-${TEMPLATE_VER}"
   if ! gcloud compute instance-templates describe "$TMPL" >/dev/null 2>&1; then
-    echo "    - Creating instance template: $TMPL"
+    echo "    - Creating instance template: $TMPL (for Network LB passthrough)"
     STARTUP=$(cat <<EOF
 #!/usr/bin/env bash
 set -euxo pipefail
 apt-get update && apt-get install -y docker.io jq
 # TLS files
 mkdir -p /var/lib/${APP}-certs
-gcloud secrets versions access latest --secret ${SEC_CERT} > /var/lib/${APP}-certs/tls.crt
-gcloud secrets versions access latest --secret ${SEC_KEY}  > /var/lib/${APP}-certs/tls.key
-chmod 600 /var/lib/${APP}-certs/tls.*
+gcloud secrets versions access latest --secret ${SEC_CERT} > /var/lib/${APP}-certs/cert.pem
+gcloud secrets versions access latest --secret ${SEC_KEY}  > /var/lib/${APP}-certs/key.pem
+chmod 600 /var/lib/${APP}-certs/*.pem
 # Run container
 /usr/bin/docker run -d --name ${APP} --restart unless-stopped \
   -p ${PORT_TLS}:443 -p ${PORT_HTTP}:80 \
-  -v /var/lib/${APP}-certs:/certs:ro \
+  -v /var/lib/${APP}-certs:/app:ro \
   -e FQDN=${FQDN} \
-  ${IMAGE} --tls-cert=/certs/tls.crt --tls-key=/certs/tls.key
+  ${IMAGE}
 EOF
 )
     gcloud compute instance-templates create "$TMPL" \
@@ -288,7 +275,7 @@ EOF
       --service-account="$VM_SA" --scopes=https://www.googleapis.com/auth/cloud-platform \
       --tags="$APP" \
       --metadata=startup-script="$STARTUP" \
-      --network-interface=network="$NETWORK",subnet="$SUBNET",no-address \
+      --network-interface=network="$NETWORK",subnet="projects/${PROJECT_ID}/regions/${REGION}/subnetworks/${SUBNET}",no-address \
       --image-family=ubuntu-2204-lts --image-project=ubuntu-os-cloud
     echo "    - Instance template created successfully"
   else 
@@ -318,77 +305,131 @@ EOF
   echo "    - Configuring autoscaling (min: $MIN, max: $MAX)"
   gcloud compute instance-groups managed set-autoscaling "$MIG" --zone="$Z" --min-num-replicas="$MIN" --max-num-replicas="$MAX" --target-cpu-utilization=0.6 --cool-down-period=60 >/dev/null
 
-  # 6.4 Health check & backend service
+  # 6.4 Health check & backend service for Network Load Balancer
   if ! gcloud compute health-checks describe "hc-${APP}-${REGION}" --region="$REGION" >/dev/null 2>&1; then
-    echo "    - Creating health check"
-    gcloud compute health-checks create tcp "hc-${APP}-${REGION}" --region="$REGION" --port="$PORT_TLS"
+    echo "    - Creating TCP health check for Network LB"
+    gcloud compute health-checks create tcp "hc-${APP}-${REGION}" --region="$REGION" --port="$PORT_TLS" --check-interval=10s --timeout=5s --healthy-threshold=2 --unhealthy-threshold=3
     echo "    - Health check created successfully"
   else 
     echo "    - Health check already exists"
   fi
-  if ! gcloud compute backend-services describe "be-${APP}-${REGION}-tcp" --region="$REGION" >/dev/null 2>&1; then
-    echo "    - Creating backend service"
-    gcloud compute backend-services create "be-${APP}-${REGION}-tcp" --region="$REGION" --protocol=TCP --health-checks="hc-${APP}-${REGION}" --health-checks-region="$REGION"
+
+  if ! gcloud compute backend-services describe "be-${APP}-${REGION}-nlb" --region="$REGION" >/dev/null 2>&1; then
+    echo "    - Creating backend service for Network LB (external passthrough)"
+    gcloud compute backend-services create "be-${APP}-${REGION}-nlb" \
+      --load-balancing-scheme=EXTERNAL \
+      --protocol=TCP \
+      --region="$REGION" \
+      --health-checks="hc-${APP}-${REGION}" \
+      --health-checks-region="$REGION"
     echo "    - Backend service created successfully"
   else 
     echo "    - Backend service already exists"
   fi
+
   # attach MIG if missing
   IG_URL=$(gcloud compute instance-groups managed describe "$MIG" --zone="$Z" --format="value(instanceGroup)")
-  if ! gcloud compute backend-services describe "be-${APP}-${REGION}-tcp" --region="$REGION" --format=json | grep -q "$IG_URL"; then
-    echo "    - Attaching MIG to backend service"
-    gcloud compute backend-services add-backend "be-${APP}-${REGION}-tcp" --region="$REGION" --instance-group="$MIG" --instance-group-zone="$Z"
+  if ! gcloud compute backend-services describe "be-${APP}-${REGION}-nlb" --region="$REGION" --format=json | grep -q "$IG_URL"; then
+    echo "    - Attaching MIG to Network LB backend service"
+    gcloud compute backend-services add-backend "be-${APP}-${REGION}-nlb" \
+      --region="$REGION" \
+      --instance-group="$MIG" \
+      --instance-group-zone="$Z" \
+      --balancing-mode=CONNECTION
     echo "    - MIG attached successfully"
   else
     echo "    - MIG already attached to backend service"
   fi
 
-  # 6.5 IP & forwarding rule 443
+  # 6.5 External IP & Network Load Balancer forwarding rule
   if ! gcloud compute addresses describe "${APP}-ip-${REGION}" --region="$REGION" >/dev/null 2>&1; then
-    echo "    - Creating external IP address"
+    echo "    - Creating external IP address for Network LB"
     gcloud compute addresses create "${APP}-ip-${REGION}" --region="$REGION"
     echo "    - External IP address created successfully"
   else 
     echo "    - External IP address already exists"
   fi
+
+  # HTTPS forwarding rule (443) - Network Load Balancer
   if ! gcloud compute forwarding-rules describe "fr-${APP}-${REGION}-443" --region="$REGION" >/dev/null 2>&1; then
-    echo "    - Creating forwarding rule for port 443"
-    gcloud compute forwarding-rules create "fr-${APP}-${REGION}-443" --region="$REGION" --load-balancing-scheme=EXTERNAL --address="${APP}-ip-${REGION}" --ports="$PORT_TLS" --backend-service="be-${APP}-${REGION}-tcp"
-    echo "    - Forwarding rule created successfully"
+    echo "    - Creating Network LB forwarding rule for HTTPS (passthrough)"
+    gcloud compute forwarding-rules create "fr-${APP}-${REGION}-443" \
+      --region="$REGION" \
+      --load-balancing-scheme=EXTERNAL \
+      --address="${APP}-ip-${REGION}" \
+      --ports="$PORT_TLS" \
+      --backend-service="be-${APP}-${REGION}-nlb"
+    echo "    - HTTPS forwarding rule created successfully"
   else 
-    echo "    - Forwarding rule for port 443 already exists"
+    echo "    - HTTPS forwarding rule already exists"
+  fi
+
+  # HTTP forwarding rule (80) - Network Load Balancer  
+  if ! gcloud compute forwarding-rules describe "fr-${APP}-${REGION}-80" --region="$REGION" >/dev/null 2>&1; then
+    echo "    - Creating Network LB forwarding rule for HTTP (redirect)"
+    gcloud compute forwarding-rules create "fr-${APP}-${REGION}-80" \
+      --region="$REGION" \
+      --load-balancing-scheme=EXTERNAL \
+      --address="${APP}-ip-${REGION}" \
+      --ports="$PORT_HTTP" \
+      --backend-service="be-${APP}-${REGION}-nlb"
+    echo "    - HTTP forwarding rule created successfully"
+  else 
+    echo "    - HTTP forwarding rule already exists"
   fi
 
 done
 
-echo "[7/7] DNS A Record"
-# Create A record with geolocation policy if missing (leave existing untouched)
+echo "[10/12] DNS A Record - Network Load Balancer IPs"
+# Create A record with geolocation policy using Network LB IPs
 if ! gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --name="${FQDN}." --type=A --format="value(name)" | grep -q "^${FQDN}.\s*$"; then
-  echo "  - Creating geo-distributed A record for ${FQDN}"
-  R1=${REGIONS[0]}; R2=${REGIONS[1]:-${REGIONS[0]}}
-  IP_R1=$(gcloud compute addresses describe "${APP}-ip-${R1}" --region="$R1" --format='get(address)')
-  IP_R2=$(gcloud compute addresses describe "${APP}-ip-${R2}" --region="$R2" --format='get(address)')
+  echo "  - Creating geo-distributed A record for ${FQDN} using Network LB IPs"
+  
+  # Get IP addresses for all regions and build geo routing data
+  declare -a GEO_DATA=()
+  
+  for REGION in "${REGIONS[@]}"; do
+    IP=$(gcloud compute addresses describe "${APP}-ip-${REGION}" --region="$REGION" --format='get(address)')
+    
+    # Use GCP regions directly for geo routing
+    GEO_DATA+=("${REGION}=${IP}")
+    echo "    - Region $REGION: $IP"
+  done
+  
+  # Join geo data with semicolons
+  GEO_POLICY_DATA=$(IFS=';'; echo "${GEO_DATA[*]}")
+  
+  echo "    - Creating A record with geo routing policy: $GEO_POLICY_DATA"
   gcloud dns record-sets create "${FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=30 \
     --routing-policy-type=GEO \
-    --routing-policy-data="${R2}=${IP_R2};${R1}=${IP_R1};default=${IP_R1}"
-  echo "  - A record created successfully"
+    --routing-policy-data="$GEO_POLICY_DATA"
+    
+  echo "  - A record created successfully with geo-routing to closest regions"
 else
   echo "  - A record for ${FQDN} already exists, not modifying"
 fi
 
 ########################################
-# 8) OUTPUTS
+# 11) OUTPUTS
 ########################################
-echo "[8/8] Outputs"
-echo "External IP addresses:"
+echo "[11/12] Outputs"
+echo "Network Load Balancer IP addresses (external passthrough):"
 for REGION in "${REGIONS[@]}"; do
   IP=$(gcloud compute addresses describe "${APP}-ip-${REGION}" --region="$REGION" --format='get(address)' 2>/dev/null || echo "<not-created>")
   echo "  ${REGION}: ${IP}"
 done
 
+echo ""
+echo "Backend health status:"
+for REGION in "${REGIONS[@]}"; do
+  echo "  ${REGION}:"
+  gcloud compute backend-services get-health "be-${APP}-${REGION}-nlb" --region="$REGION" --format="table(status.healthStatus[].instance.basename(),status.healthStatus[].healthState)" 2>/dev/null || echo "    - Backend service not ready yet"
+done
+
 ########################################
-# 9) SMOKE TEST REMINDER
+# 12) SMOKE TEST REMINDER
 ########################################
+echo "[12/12] Deployment complete"
 echo ""
 echo "Deployment complete! After DNS propagates, test with:"
 echo "  curl -vk https://${FQDN}/healthz"

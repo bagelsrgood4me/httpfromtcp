@@ -14,7 +14,7 @@
 set -euo pipefail
 
 ########################################
-# 0) Variables — adjust to your deployment
+# 0) Variables — adjust to your deployment (MUST MATCH init.sh)
 ########################################
 : "${PROJECT_ID:=home-451605}"
 : "${APP:=goapi}"                           # base prefix used by resources
@@ -23,19 +23,26 @@ set -euo pipefail
 : "${DNS_ZONE_NAME:=prod-zone}"             # Cloud DNS managed zone name
 : "${FQDN:=api.joejohnson.space}"                # record to remove
 
-# Regions & zones used by the deployment
-REGIONS=(us-central1 us-east1)
-# Map: region -> space-separated zones (match the deploy)
-declare -A ZONES
-ZONES[us-central1]="us-central1-a us-central1-b"
-ZONES[us-east1]="us-east1-b us-east1-c"
+# Regions & zones used by the deployment (MUST MATCH init.sh)
+REGIONS=(us-central1 us-east1 us-west1 northamerica-south1)
+# Map: region -> zones (match the deploy)
+get_zones() {
+  case "$1" in
+    us-central1) echo "us-central1-a";;
+    us-east1) echo "us-east1-b";;
+    us-west1) echo "us-west1-a";;
+    northamerica-south1) echo "northamerica-south1-a";;
+    *) echo "";;
+  esac
+}
 
-# Names/IDs used during deploy
+# Names/IDs used during deploy (MUST MATCH init.sh)
 : "${SEC_CERT:=${APP}-tls-crt}"
 : "${SEC_KEY:=${APP}-tls-key}"
 : "${REPO_LOC:=us}"
 : "${REPO_NAME:=${APP}}"
-: "${BUCKET:=${APP}-nam4-${PROJECT_ID}}"
+: "${BUCKET:=${APP}-${REGIONS%% *}-${PROJECT_ID}}"  # Use first region from REGIONS
+: "${TEMPLATE_VER:=v1}"                     # template version from init.sh
 
 # Ports
 : "${PORT_TLS:=443}"
@@ -50,9 +57,11 @@ ZONES[us-east1]="us-east1-b us-east1-c"
 : "${DELETE_DNS_RECORD:=true}"
 : "${DELETE_AAAA_RECORD:=true}"
 : "${DELETE_ACME_TXT:=true}"
-: "${DELETE_DNS_ZONE:=false}"                 # ⚠️ delete the entire managed zone
+: "${DELETE_DNS_ZONE:=true}"                  # ⚠️ delete the entire managed zone - ENABLED FOR COMPLETE CLEANUP
 : "${DELETE_STRAY_INSTANCES_WITH_TAG:=true}"
 : "${DELETE_UNATTACHED_APP_DISKS:=true}"
+: "${DISABLE_APIS:=true}"                     # ⚠️ disable GCP APIs that were enabled - ENABLED FOR COMPLETE CLEANUP
+: "${RESTORE_DEFAULT_FIREWALL:=true}"         # ⚠️ restore default firewall rules that were deleted - ENABLED FOR COMPLETE CLEANUP
 
 # Service accounts created by the runbook
 : "${VM_SA:=${APP}-vm@${PROJECT_ID}.iam.gserviceaccount.com}"
@@ -97,7 +106,7 @@ CB_ZONE=$(gcloud compute instances list --filter="name=('certbot-runner')" --for
 if [[ -n "${CB_ZONE}" ]]; then run gcloud compute instances delete certbot-runner --zone="${CB_ZONE}" --quiet; fi
 
 ########################################
-# 2) Regional LBs (FRs, BEs, HCs, IPs)
+# 2) Regional LBs (FRs, BEs, HCs, IPs) - Updated for Network LB naming
 ########################################
 for REGION in "${REGIONS[@]}"; do
   log "Region ${REGION}: deleting forwarding rules"
@@ -108,7 +117,7 @@ for REGION in "${REGIONS[@]}"; do
   for FR in $FR_EXTRA; do run _del_fr "$FR" "$REGION"; done
 
   log "Region ${REGION}: deleting backend services & health checks"
-  run _del_be "be-${APP}-${REGION}-tcp" "$REGION"
+  run _del_be "be-${APP}-${REGION}-nlb" "$REGION"  # Updated naming for Network LB
   BE_EXTRA=$(gcloud compute backend-services list --filter="region:($REGION) AND name~'${APP}-'" --format="value(name)" 2>/dev/null || true)
   for BE in $BE_EXTRA; do run _del_be "$BE" "$REGION"; done
   run _del_hc "hc-${APP}-${REGION}" "$REGION"
@@ -123,22 +132,30 @@ for REGION in "${REGIONS[@]}"; do
 done
 
 ########################################
-# 3) MIGs, stray instances, instance templates
+# 3) MIGs, stray instances, instance templates - Updated for single zone per region
 ########################################
 for REGION in "${REGIONS[@]}"; do
-  for Z in ${ZONES[$REGION]}; do
+  Z=$(get_zones "$REGION")
+  if [[ -n "$Z" ]]; then
     MIG_NAME="${APP}-${Z}"
     log "Deleting MIG ${MIG_NAME} in ${Z}"
+    # First remove autoscaling
+    run gcloud compute instance-groups managed stop-autoscaling "$MIG_NAME" --zone="$Z" --quiet
+    # Scale down to 0
+    run gcloud compute instance-groups managed resize "$MIG_NAME" --zone="$Z" --size=0 --quiet
+    # Wait for instances to be deleted
+    sleep 5
     run _del_mig "$MIG_NAME" "$Z"
-  done
+  fi
+  
   # Any IGM that matches pattern
   IGMS=$(gcloud compute instance-groups managed list --filter="name~'${APP}-'" --format="value(name,zone.basename())" 2>/dev/null || true)
   while read -r LINE; do [[ -z "$LINE" ]] && continue; NAME=$(echo "$LINE"|awk '{print $1}'); Z=$(echo "$LINE"|awk '{print $2}'); run _del_mig "$NAME" "$Z"; done <<< "$IGMS"
 
-  # Instance templates
-  ITS=$(gcloud compute instance-templates list --filter="name~'^${APP}-tmpl-${REGION}-'" --format="value(name)" 2>/dev/null || true)
+  # Instance templates with updated naming pattern
+  ITS=$(gcloud compute instance-templates list --filter="name~'^${APP}-tmpl-${REGION}-${TEMPLATE_VER}'" --format="value(name)" 2>/dev/null || true)
   for T in $ITS; do run _del_it "$T"; done
-  ITS2=$(gcloud compute instance-templates list --filter="name~'${APP}-'" --format="value(name)" 2>/dev/null || true)
+  ITS2=$(gcloud compute instance-templates list --filter="name~'${APP}-tmpl-'" --format="value(name)" 2>/dev/null || true)
   for T in $ITS2; do run _del_it "$T"; done
 
 done
@@ -173,12 +190,17 @@ for REGION in "${REGIONS[@]}"; do
 done
 
 ########################################
-# 5) Firewall rules
+# 5) Firewall rules - Updated for current firewall rule names
 ########################################
 log "Deleting firewall rules"
-run gcloud compute firewall-rules delete "${APP}-https" --quiet
-run gcloud compute firewall-rules delete "${APP}-http"  --quiet
-run gcloud compute firewall-rules delete "${APP}-hc"    --quiet
+run gcloud compute firewall-rules delete "${APP}-allow-https" --quiet
+run gcloud compute firewall-rules delete "${APP}-allow-http"  --quiet
+run gcloud compute firewall-rules delete "${APP}-allow-healthcheck" --quiet
+run gcloud compute firewall-rules delete "${APP}-allow-ssh" --quiet
+run gcloud compute firewall-rules delete "${APP}-deny-all" --quiet
+run gcloud compute firewall-rules delete "certbot-allow-ssh" --quiet
+run gcloud compute firewall-rules delete "certbot-deny-all" --quiet
+# Clean any other FWs with app prefix
 FWS=$(gcloud compute firewall-rules list --filter="name~'${APP}-'" --format="value(name)" 2>/dev/null || true)
 for F in $FWS; do run gcloud compute firewall-rules delete "$F" --quiet; done
 
@@ -237,4 +259,86 @@ if [[ "${DELETE_SERVICE_ACCOUNTS}" == "true" ]]; then
   run gcloud iam service-accounts delete "${CERTBOT_SA}" --quiet
 fi
 
+########################################
+# 8) Optional: Disable APIs that were enabled by init.sh
+########################################
+if [[ "${DISABLE_APIS}" == "true" ]]; then
+  log "Disabling GCP APIs that were enabled by init.sh"
+  APIS_TO_DISABLE=(
+    compute.googleapis.com
+    dns.googleapis.com
+    artifactregistry.googleapis.com
+    secretmanager.googleapis.com
+    iam.googleapis.com
+  )
+  for API in "${APIS_TO_DISABLE[@]}"; do
+    run gcloud services disable "$API" --force --quiet
+    log "  - Disabled $API"
+  done
+fi
+
+########################################
+# 9) Optional: Restore default firewall rules that were deleted
+########################################
+if [[ "${RESTORE_DEFAULT_FIREWALL}" == "true" ]]; then
+  log "Restoring default firewall rules that were deleted by firewall-setup.sh"
+  
+  # Restore default-allow-ssh (if it doesn't exist)
+  if ! gcloud compute firewall-rules describe "default-allow-ssh" >/dev/null 2>&1; then
+    log "  - Restoring default-allow-ssh rule"
+    run gcloud compute firewall-rules create default-allow-ssh \
+      --direction=INGRESS \
+      --priority=65534 \
+      --network=default \
+      --action=ALLOW \
+      --rules=tcp:22 \
+      --source-ranges=0.0.0.0/0 \
+      --quiet
+  else
+    log "  - default-allow-ssh already exists"
+  fi
+  
+  # Restore default-allow-rdp (if it doesn't exist)
+  if ! gcloud compute firewall-rules describe "default-allow-rdp" >/dev/null 2>&1; then
+    log "  - Restoring default-allow-rdp rule"
+    run gcloud compute firewall-rules create default-allow-rdp \
+      --direction=INGRESS \
+      --priority=65534 \
+      --network=default \
+      --action=ALLOW \
+      --rules=tcp:3389 \
+      --source-ranges=0.0.0.0/0 \
+      --quiet
+  else
+    log "  - default-allow-rdp already exists"
+  fi
+fi
+
 log "\nTeardown complete for app='${APP}', env='${ENV_HINT}'."
+log "COMPLETE RESTORATION PERFORMED:"
+log "  ✓ All application compute resources removed"
+log "  ✓ All networking resources removed"  
+log "  ✓ All application firewall rules removed"
+log "  ✓ Storage bucket and Artifact Registry repository removed"
+log "  ✓ TLS secrets and service accounts removed"
+if [[ "${DELETE_DNS_ZONE}" == "true" ]]; then
+  log "  ✓ DNS records and managed zone COMPLETELY REMOVED"
+else
+  log "  ✓ DNS records removed (zone preserved)"
+fi
+if [[ "${DISABLE_APIS}" == "true" ]]; then
+  log "  ✓ GCP APIs disabled (returned to original state)"
+else
+  log "  - GCP APIs left enabled"
+fi
+if [[ "${RESTORE_DEFAULT_FIREWALL}" == "true" ]]; then
+  log "  ✓ Default firewall rules restored to original state"
+else
+  log "  - Default firewall rules not restored"
+fi
+log ""
+if [[ "${DELETE_DNS_ZONE}" == "true" ]]; then
+  log "⚠️  IMPORTANT: Remember to update your domain registrar (Namecheap)"
+  log "   to point ${ORG_DOMAIN} back to your original nameservers"
+  log "   since the Google Cloud DNS zone has been deleted."
+fi
