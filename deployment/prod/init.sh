@@ -232,56 +232,21 @@ else
   echo "  - TLS secrets already have versions; skip bootstrap"
 fi
 
-echo "[5/7] DNS A Record"
-# Create A record with geolocation policy if missing (leave existing untouched)
-if ! gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --name="${FQDN}." --type=A --format="value(name)" | grep -q "^${FQDN}.\s*$"; then
-  echo "  - Creating geo-distributed A record for ${FQDN}"
-  R1=${REGIONS[0]}; R2=${REGIONS[1]:-${REGIONS[0]}}
-  IP_R1=$(gcloud compute addresses describe "${APP}-ip-${R1}" --region="$R1" --format='get(address)')
-  IP_R2=$(gcloud compute addresses describe "${APP}-ip-${R2}" --region="$R2" --format='get(address)')
-  gcloud dns record-sets create "${FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=30 \
-    --routing-policy-type=GEO \
-    --routing-policy-data="${R2}=${IP_R2};${R1}=${IP_R1};default=${IP_R1}"
-  echo "  - A record created successfully"
-else
-  echo "  - A record for ${FQDN} already exists, not modifying"
-fi
+########################################
+# 5) FIREWALL (create if missing)
+########################################
+echo "[5/7] Firewall"
+# Source and execute the firewall setup script
+source "$(dirname "$0")/firewall-setup.sh"
+setup_firewall_rules "$APP" "$NETWORK" "$PORT_TLS" "$PORT_HTTP"
 
 ########################################
-# 6) FIREWALL (create if missing)
+# 6) PER‑REGION Infra — NAT, template, MIGs, HC, BE, IP, FR
 ########################################
-echo "[6/7] Firewall"
-if ! gcloud compute firewall-rules describe "${APP}-https" >/dev/null 2>&1; then
-  echo "  - Creating HTTPS firewall rule"
-  gcloud compute firewall-rules create "${APP}-https" --network="$NETWORK" --direction=INGRESS --action=ALLOW --rules=tcp:${PORT_TLS} --source-ranges=0.0.0.0/0 --target-tags="$APP"
-  echo "  - HTTPS firewall rule created successfully"
-else 
-  echo "  - ${APP}-https firewall rule already exists"
-fi
-
-if ! gcloud compute firewall-rules describe "${APP}-http" >/dev/null 2>&1; then
-  echo "  - Creating HTTP firewall rule"
-  gcloud compute firewall-rules create "${APP}-http"  --network="$NETWORK" --direction=INGRESS --action=ALLOW --rules=tcp:${PORT_HTTP} --source-ranges=0.0.0.0/0 --target-tags="$APP"
-  echo "  - HTTP firewall rule created successfully"
-else 
-  echo "  - ${APP}-http firewall rule already exists"
-fi
-
-if ! gcloud compute firewall-rules describe "${APP}-hc" >/dev/null 2>&1; then
-  echo "  - Creating health check firewall rule"
-  gcloud compute firewall-rules create "${APP}-hc"    --network="$NETWORK" --direction=INGRESS --action=ALLOW --rules=tcp:${PORT_TLS},tcp:${PORT_HTTP} --source-ranges=130.211.0.0/22,35.191.0.0/16 --target-tags="$APP"
-  echo "  - Health check firewall rule created successfully"
-else 
-  echo "  - ${APP}-hc health check firewall rule already exists"
-fi
-
-########################################
-# 7) PER‑REGION Infra — NAT, template, MIGs, HC, BE, IP, FR
-########################################
-echo "[7/7] Regional infra"
+echo "[6/7] Regional infra"
 for REGION in "${REGIONS[@]}"; do
   echo "  == ${REGION} =="
-  # 7.1 NAT (router + nat)
+  # 6.1 NAT (router + nat)
   if ! gcloud compute routers describe "${APP}-nat-router-${REGION}" --region="$REGION" >/dev/null 2>&1; then
     echo "    - Creating NAT router"
     gcloud compute routers create "${APP}-nat-router-${REGION}" --region="$REGION" --network="$NETWORK"
@@ -297,7 +262,7 @@ for REGION in "${REGIONS[@]}"; do
     echo "    - Cloud NAT already exists"
   fi
 
-  # 7.2 Instance template (versioned by TEMPLATE_VER)
+  # 6.2 Instance template (versioned by TEMPLATE_VER)
   TMPL="${APP}-tmpl-${REGION}-${TEMPLATE_VER}"
   if ! gcloud compute instance-templates describe "$TMPL" >/dev/null 2>&1; then
     echo "    - Creating instance template: $TMPL"
@@ -330,7 +295,7 @@ EOF
     echo "    - Instance template $TMPL already exists"
   fi
 
-  # 7.3 MIG for the single zone (create/scale; ensure template)
+  # 6.3 MIG for the single zone (create/scale; ensure template)
   Z=$(get_zones "$REGION")
   MIG="${APP}-${Z}"
   if ! gcloud compute instance-groups managed describe "$MIG" --zone="$Z" >/dev/null 2>&1; then
@@ -353,7 +318,7 @@ EOF
   echo "    - Configuring autoscaling (min: $MIN, max: $MAX)"
   gcloud compute instance-groups managed set-autoscaling "$MIG" --zone="$Z" --min-num-replicas="$MIN" --max-num-replicas="$MAX" --target-cpu-utilization=0.6 --cool-down-period=60 >/dev/null
 
-  # 7.4 Health check & backend service
+  # 6.4 Health check & backend service
   if ! gcloud compute health-checks describe "hc-${APP}-${REGION}" --region="$REGION" >/dev/null 2>&1; then
     echo "    - Creating health check"
     gcloud compute health-checks create tcp "hc-${APP}-${REGION}" --region="$REGION" --port="$PORT_TLS"
@@ -378,7 +343,7 @@ EOF
     echo "    - MIG already attached to backend service"
   fi
 
-  # 7.5 IP & forwarding rule 443
+  # 6.5 IP & forwarding rule 443
   if ! gcloud compute addresses describe "${APP}-ip-${REGION}" --region="$REGION" >/dev/null 2>&1; then
     echo "    - Creating external IP address"
     gcloud compute addresses create "${APP}-ip-${REGION}" --region="$REGION"
@@ -395,6 +360,21 @@ EOF
   fi
 
 done
+
+echo "[7/7] DNS A Record"
+# Create A record with geolocation policy if missing (leave existing untouched)
+if ! gcloud dns record-sets list --zone="$DNS_ZONE_NAME" --name="${FQDN}." --type=A --format="value(name)" | grep -q "^${FQDN}.\s*$"; then
+  echo "  - Creating geo-distributed A record for ${FQDN}"
+  R1=${REGIONS[0]}; R2=${REGIONS[1]:-${REGIONS[0]}}
+  IP_R1=$(gcloud compute addresses describe "${APP}-ip-${R1}" --region="$R1" --format='get(address)')
+  IP_R2=$(gcloud compute addresses describe "${APP}-ip-${R2}" --region="$R2" --format='get(address)')
+  gcloud dns record-sets create "${FQDN}." --zone="$DNS_ZONE_NAME" --type=A --ttl=30 \
+    --routing-policy-type=GEO \
+    --routing-policy-data="${R2}=${IP_R2};${R1}=${IP_R1};default=${IP_R1}"
+  echo "  - A record created successfully"
+else
+  echo "  - A record for ${FQDN} already exists, not modifying"
+fi
 
 ########################################
 # 8) OUTPUTS

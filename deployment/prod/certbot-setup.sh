@@ -16,36 +16,6 @@ setup_certbot_runner() {
     echo "  - Setting up certbot VM with external IP for internet access..."
     local region="${zone%-*}"
 
-    # Create firewall rule to allow IAP SSH access to certbot VMs
-    if ! gcloud compute firewall-rules describe "allow-iap-ssh-certbot" >/dev/null 2>&1; then
-        echo "    - Creating firewall rule to allow IAP SSH access to certbot VMs"
-        gcloud compute firewall-rules create "allow-iap-ssh-certbot" \
-            --network="$network" \
-            --direction=INGRESS \
-            --action=ALLOW \
-            --rules=tcp:22 \
-            --source-ranges=35.235.240.0/20 \
-            --target-tags=certbot \
-            --priority=400
-    else
-        echo "    - Firewall rule 'allow-iap-ssh-certbot' already exists, skipping creation"
-    fi
-
-    # Create firewall rule to block all other inbound traffic to certbot VMs
-    if ! gcloud compute firewall-rules describe "deny-certbot-ingress" >/dev/null 2>&1; then
-        echo "    - Creating firewall rule to block other inbound traffic to certbot VMs"
-        gcloud compute firewall-rules create "deny-certbot-ingress" \
-            --network="$network" \
-            --direction=INGRESS \
-            --action=DENY \
-            --rules=all \
-            --source-ranges=0.0.0.0/0 \
-            --target-tags=certbot \
-            --priority=500
-    else
-        echo "    - Firewall rule 'deny-certbot-ingress' already exists, skipping creation"
-    fi
-
     local startup_script=$(cat << 'EOSCRIPT'
 #!/usr/bin/env bash
 set -xe
